@@ -29,15 +29,22 @@ already does natively, it just wires it into GitHub Actions:
 ## Usage
 
 ```yaml
-- uses: KovantAI/rstest-action@v0.17.0
+- uses: KovantAI/rstest-action@v0.18.0
   with:
     python-version: "3.13"
+    # pip project: install your dependencies too. For a uv project,
+    # delete this line and the action runs `uv sync --dev`.
+    install: pip install -r requirements.txt rstest
     args: "-n auto"
 ```
 
+Without `install:`, the action installs only rstest on a pip project, and tests
+that import your dependencies fail at collection.
+
 Pin the action to a release tag (as above) or, for supply-chain hardening,
-to a full commit SHA. Set `version:` to pin the rstest wheel too; without
-it the action installs the latest rstest from PyPI. With `runner: uv` (the
+to a full commit SHA. Pin the rstest wheel too: in the `install:` command
+(`rstest==X.Y.Z`), or with `version:` when `install:` is not set. Otherwise the
+action installs the latest rstest from PyPI. With `runner: uv` (the
 default when the project has a `uv.lock` or `[tool.uv]`) the action runs
 `uv sync --dev` and ignores `version:`: pin rstest in your lockfile instead.
 
@@ -47,7 +54,7 @@ default when the project has a `uv.lock` or `[tool.uv]`) the action runs
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0            # --changed needs history to diff the base
-- uses: KovantAI/rstest-action@v0.17.0
+- uses: KovantAI/rstest-action@v0.18.0
   with:
     changed: strict          # full run on unconnectable files; exit 5 on nothing-affected
     base-ref: origin/main
@@ -63,10 +70,36 @@ which in a clean checkout selects nothing and passes green (or exits 5 under
 `strict`). So the example above is safe on both `pull_request` and pushes to
 `main`.
 
+### Stress new and edited tests (`--stress-new`)
+
+```yaml
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 0            # finds where the PR branched off
+- uses: KovantAI/rstest-action@v0.18.0
+  if: github.event_name == 'pull_request'
+  with:
+    args: "-n auto --stress-new 20"
+```
+
+Needs an rstest release that has
+[`--stress-new`](https://python-rstest.readthedocs.io/en/stable/reference/cli/#-stress-new-n).
+When a round fails, the job fails and the first failing round's journal is
+uploaded with the run's, so `rstest replay --ci <run>` re-runs that round.
+
+- **Use it on pull requests.** On a push there is no PR base, and the action
+  passes one only when `changed` is on. Without it rstest compares the clean
+  checkout with `HEAD`, finds no new or edited test, and the job passes with
+  nothing stressed. With `changed: true` a push is compared with the commit
+  before it, but then only the affected tests run at all.
+- **Don't combine it with `fail-under-ratio`.** If the main run also has
+  failures within the ratio, the gate passes the job even though a stress
+  round failed. Run `--stress-new` in a job without the ratio.
+
 ### Real-LLM / nondeterministic suite (fail-ratio gate)
 
 ```yaml
-- uses: KovantAI/rstest-action@v0.17.0
+- uses: KovantAI/rstest-action@v0.18.0
   with:
     args: "-m acceptance -n 2"
     reruns: "2"
@@ -79,7 +112,7 @@ which in a clean checkout selects nothing and passes green (or exits 5 under
 ### Gate on suite health (doctor metrics)
 
 ```yaml
-- uses: KovantAI/rstest-action@v0.17.0
+- uses: KovantAI/rstest-action@v0.18.0
   with:
     args: "-n auto"
     doctor-fail-on: "parallel_efficiency<25, imbalance_pct>70"
@@ -92,8 +125,10 @@ has no `parallel_efficiency`) are skipped, not failed.
 ### Sharding
 
 Shards balance by the duration cache, so every shard must partition from the
-same cache snapshot. Use the `artifact` (or `remote`)
-[cache backend](#warm-cache-as-a-service), not the default `actions-cache`:
+same cache snapshot. Use the `artifact`
+[cache backend](#warm-cache-as-a-service), not a live `remote` (for an object
+store, use the [snapshot layout](https://python-rstest.readthedocs.io/en/stable/guides/ci-shared-cache/#one-snapshot-per-shard-matrix))
+or the default `actions-cache`:
 with `actions-cache` each shard saves and restores on its own (every shard
 tries to save the same key and only the first wins), so shards can restore
 different entries. Resolve the warm run **once** upstream and pass it to every
@@ -125,8 +160,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: KovantAI/rstest-action@v0.17.0
+      - uses: KovantAI/rstest-action@v0.18.0
         with:
+          # pip project: install your dependencies too. For a uv project,
+          # delete this line and the action runs `uv sync --dev`.
+          install: pip install -r requirements.txt rstest
           args: "-n 4"            # explicit: -n auto can resolve to 1 worker, which --shard rejects
           cache-backend: artifact
           warm-run-id: ${{ needs.warm.outputs.run-id }}
@@ -156,7 +194,7 @@ jobs:
         project: [libs/core, libs/cli, services/api]
     steps:
       - uses: actions/checkout@v7
-      - uses: KovantAI/rstest-action@v0.17.0
+      - uses: KovantAI/rstest-action@v0.18.0
         with:
           python-version: "3.13"
           working-directory: ${{ matrix.project }}
@@ -205,7 +243,7 @@ permissions: { contents: read, actions: read }
 strategy: { matrix: { shard: [1, 2, 3, 4] } }
 steps:
   - uses: actions/checkout@v7
-  - uses: KovantAI/rstest-action@v0.17.0
+  - uses: KovantAI/rstest-action@v0.18.0
     with:
       python-version: "3.13"
       cache-backend: artifact
@@ -236,8 +274,11 @@ default-branch pushes. The action uploads them with no setup:
 - `remote` and `cache: false`: nothing is uploaded. Pass the remote itself to
   `--fleet` instead.
 
-A segment holds test ids, outcomes, timings and fixture names. On a public
-repository anyone can download it.
+A segment holds test ids, outcomes, timings and fixture names. After a green
+run of the whole suite it also holds the commit, the installed packages with
+their versions, and the values of `PYTEST_ADDOPTS`, `PYTHONPATH` and a few
+other variables ([full list](https://python-rstest.readthedocs.io/en/stable/reference/security/#what-a-cache-segment-holds)),
+so keep secrets out of those. On a public repository anyone can download it.
 
 ### Object store (S3 / GCS / HTTP): OIDC, no secrets in the URL
 
@@ -249,14 +290,18 @@ permissions: { id-token: write, contents: read }
 steps:
   - uses: aws-actions/configure-aws-credentials@v4
     with: { role-to-assume: arn:aws:iam::…:role/ci, aws-region: us-east-1 }
-  - uses: KovantAI/rstest-action@v0.17.0
+  - uses: KovantAI/rstest-action@v0.18.0
     with:
       python-version: "3.13"
       cache-remote: s3://ci-cache/rstest        # gs://… or https://… too
       cache-compact-threshold: "50"             # fold segments inline past N (keep 20-50)
-      shard: ${{ matrix.shard }}
-      shard-total: 4
 ```
+
+This is for an unsharded job. Don't add `shard` to it: shards that read a live
+remote can each see a different cache, and tests can be dropped or run twice
+while the build stays green. Use the
+[snapshot layout](https://python-rstest.readthedocs.io/en/stable/guides/ci-shared-cache/#one-snapshot-per-shard-matrix)
+for a matrix.
 
 Setting `cache-remote` selects the `remote` backend automatically. A shared
 mount (`cache-remote: /mnt/ci-cache/rstest`) needs no pull/push bookends beyond
@@ -310,7 +355,7 @@ covers GCS / Azure / HTTP.
 | `cache-backend` | `actions-cache` | `actions-cache` / `artifact` / `remote`: see [Warm cache as a service](#warm-cache-as-a-service) |
 | `cache-remote` | `""` | dir / `file://` / `s3://` / `gs://` / `http(s)://` remote; non-empty ⇒ `remote` backend |
 | `cache-remote-token` | `""` | bearer for an `http(s)://` remote → `RSTEST_CACHE_REMOTE_TOKEN` |
-| `cache-push` | `auto` | whether this job writes the cache: `auto` = `remote` pushes only from `push`/`schedule`/`workflow_dispatch` on `warm-from-branch` and `merge_group`; `actions-cache` saves only on `push`/`pull_request`/`schedule`/`workflow_dispatch`/`merge_group` (any other event, e.g. `pull_request_target` or `release`, never saves). `true` always, `false` never |
+| `cache-push` | `auto` | whether this job writes the cache: `auto` = `remote` pushes only from `push`/`schedule`/`workflow_dispatch` on `warm-from-branch` and `merge_group`; `actions-cache` saves only on `push`/`pull_request`/`schedule`/`workflow_dispatch`/`merge_group` (any other event, e.g. `pull_request_target` or `release`, never saves). `true` always, `false` never. The `artifact` backend ignores it |
 | `cache-compact-threshold` | `""` | `--cache-compact-threshold N`: fold loose segments inline on push past N (best-effort) |
 | `warm-from-branch` | `main` | your trusted branch. Artifact backend: its latest successful run seeds the warm cache. `remote` backend with `cache-push: auto`: the only branch whose runs push |
 | `warm-run-id` | `""` | Artifact backend: warm from this run id instead of resolving one per job; pass one id resolved upstream to every shard so they share a snapshot |
@@ -334,7 +379,7 @@ covers GCS / Azure / HTTP.
 | `fail-under-ratio` | `""` | max tolerated assertion-failure fraction (0–1); non-test exit codes still fail (see [Security and matrix behavior](#security-and-matrix-behavior)) |
 | `hard-fail-on` | `""` | regex; matching failures fail immediately, bypassing the ratio |
 | `upload-junit` | `false` | upload JUnit as an artifact |
-| `upload-replay` | `true` | when tests fail, upload the replay journal as `rstest-replay-<artifact-suffix>` for `rstest replay --ci <run>` (not under `shard`) |
+| `upload-replay` | `true` | when tests fail, upload the replay journal as `rstest-replay-<artifact-suffix>` for `rstest replay --ci <run>` (under `shard`, one per failing shard: `--leg shard-K` picks it) |
 | `upload-history` | `true` | on a push to the default branch with the `actions-cache` backend, upload the run's history segment for `rstest report --fleet gh:<org>`: see [Org-wide report](#org-wide-report) |
 
 ## Outputs
@@ -366,7 +411,8 @@ job; for a shard matrix use the `artifact` backend (see [Sharding](#sharding)).
 
 ## Security and matrix behavior
 
-> Tags before `v0.8.0` lack these fixes: they paste inputs into their
+> At the action's old path, `KovantAI/rstest/.github/actions/rstest`, tags
+> before `v0.8.0` lack these fixes: they paste inputs into their
 > scripts and have no `artifact-suffix` or `warm-from-event` input.
 
 - **Inputs never reach the shell as code.** Every input is passed to the
@@ -380,13 +426,14 @@ job; for a shard matrix use the `artifact` backend (see [Sharding](#sharding)).
   code first: an interrupt (2), internal error or lost worker (3), pytest usage
   error (4), or no tests collected (5) fails the job whatever the ratio, and so
   does exit 1 with no failing test in the JUnit (a gating flag such as
-  `doctor-fail-on` fired, or rstest refused the run). When tests failed *and* a
-  gating flag fired, the gate can't tell them apart and judges by the ratio.
+  `doctor-fail-on` or `--stress-new` fired, or rstest refused the run). When
+  tests failed *and* a gating flag fired, the gate can't tell them apart and
+  judges by the ratio.
 - **Each matrix leg gets its own artifact names.** Segments are named
   `rstest-seg-<suffix>--<run_id>-<attempt>-<shard>` (`upload-history` segments
   end in the segment's id instead of the shard), JUnit artifacts
   `rstest-junit-<suffix>[-shard-K]` and replay journals
-  `rstest-replay-<suffix>`, where `<suffix>` is `artifact-suffix`
+  `rstest-replay-<suffix>[-shard-K]`, where `<suffix>` is `artifact-suffix`
   (default: runner OS, Python version and `working-directory`, e.g.
   `Linux-py3.13-libs-core`). The warm step pulls only its own leg's segments, so
   interpreters and projects never mix. Set `artifact-suffix` yourself when legs
@@ -430,5 +477,3 @@ Artifact names now carry the leg suffix. Two consequences:
   billion-laughs); it uses `defusedxml` if installed, else a hardened stdlib
   parser.
 - rstest is on PyPI, so the default install works with no wheel URL.
-- This is a **subdir composite action**, so it is not on the Marketplace and the
-  `uses:` path is long.
